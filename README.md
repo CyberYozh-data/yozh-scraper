@@ -260,8 +260,8 @@ over Streamable HTTP:
 
 - **Scraper** → `http://localhost:8000/mcp` — the tools are exactly
   `MCP_TOOLS` in [`src/app.py`](src/app.py) (21 today: the scrape and job
-  operations, the preset CRUD and generation, `run_search`, the proxy
-  catalogue, `health`, `get_queue_stats`). That tuple is an **allowlist**: a
+  operations, the preset CRUD and generation, `run_search`, `fetch_contents`,
+  the proxy catalogue, `health`, `get_queue_stats`). That tuple is an **allowlist**: a
   route is not a tool until it is named there. Session operations and
   `resolve_proxy` and the whole `/api/v2/prem-proxies` catalog are gated
   behind `SERVICE_TOKEN` and never advertised.
@@ -269,6 +269,10 @@ over Streamable HTTP:
   **The `/mcp` endpoint itself carries no authentication** — anything on this
   list is callable by any client that can reach the port. That is why the list
   is explicit rather than "everything except a few".
+- **Scraper, for agents** → `http://localhost:8000/mcp/agent` — two tools,
+  `run_search` and `fetch_contents`, both answering in the call, with the
+  schemas cut to what an agent decides: a few KB against `/mcp`'s 100+. See
+  [src/README.md](src/README.md#for-agents-mcpagent).
 - **Crawler** → `http://localhost:8001/mcp` — tools: `create_crawl`,
   `get_crawl`, `get_crawl_results`, `cancel_crawl`, `health` (the SSE
   `events` stream is excluded — streams don't fit the MCP tool model).

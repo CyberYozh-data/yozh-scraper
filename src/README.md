@@ -82,7 +82,8 @@ retries actually happened.
 ### Scrape (async jobs)
 
 Every scrape endpoint creates a background job and returns `job_id`. Poll job
-status, then fetch results.
+status, then fetch results. To read a few pages in one call instead, use
+`POST /api/v1/contents` (see *Contents* below).
 
 Routes:
 * `POST   /api/v1/scrape/page`
@@ -418,6 +419,77 @@ curl -s -X POST http://localhost:8000/api/v1/scrape/page \
 
 ---
 
+### 11b) Page actions (dismiss banners, scroll, click "load more")
+
+`actions` runs a small list of interactions on the rendered page — after
+`wait_for_selector`, before extraction — so `raw_html`, `markdown`,
+`screenshot` and `meta.final_url` all describe the **post-action** page.
+A click that navigates works too: the runner waits out the navigation and
+re-checks it like any other.
+
+```bash
+curl -s -X POST http://localhost:8000/api/v1/scrape/page \
+  -H "Content-Type: application/json" \
+  -d '{
+    "url": "https://example.com",
+    "proxy_type": "none",
+    "actions": [
+      {"op": "click", "selector": "#onetrust-accept-btn-handler"},
+      {"op": "scroll", "count": 3},
+      {"op": "click", "selector": "button.load-more", "optional": false},
+      {"op": "wait_for_timeout", "ms": 500}
+    ],
+    "raw_html": true
+  }'
+```
+
+Ops and the fields each one takes (`optional` is accepted on all):
+
+| op | required | also accepts |
+|---|---|---|
+| `click`, `hover`, `check`, `wait_for_selector` | `selector` | `timeout_ms` |
+| `fill`, `type_text`, `select_option` | `selector`, `value` | `timeout_ms` |
+| `press_key` | `selector`, `key` | `timeout_ms` |
+| `scroll` (to an element) | `selector` | `timeout_ms` |
+| `scroll` (wheel) | — | `count` (default 3), `ms` (dwell, default 150) |
+| `wait_for_timeout` | `ms` | — |
+
+Field names mirror the [session login DSL](#sessions)'s step shape, but the
+check is stricter: a missing required field, a field the op does not read,
+or an unknown name is a 422 at submit time, not a failure after the page
+was already fetched.
+
+Semantics:
+
+- **`optional: true` (default)** — an element not found **or not
+  actionable** (hidden, covered by an overlay, disabled) within its
+  `timeout_ms` (default 5000) is skipped and `warnings` carries
+  `action_skipped[i] <op>: selector not found or not actionable within
+  <n>ms`. The headline use is "banner that may not exist". Playwright
+  cannot tell the two apart, so a "load more" hidden behind a banner reads
+  the same as a missing one — dismiss the banner first.
+- **`optional: false`** — the same miss fails the whole scrape with
+  `action_failed[i] <op>: ...`. Use it for interactions the extraction
+  depends on ("load more"), where returning the un-actioned page would be
+  a silent lie.
+- A malformed selector or an op the element does not support (`check` on
+  a non-checkbox, `select_option` on a non-`<select>`) is always a hard
+  failure, never a skip — the request can never succeed, so it does not
+  burn retries.
+- Actions are skipped when the page landed on a block endpoint or
+  `wait_for_selector` missed: that page is not the one they were written
+  for, and the fetch already fails (and rotates) on it. Likewise a
+  required action that fails on a page the block detector recognises
+  reports the block, which rotates the exit, rather than `action_failed`,
+  which ends the retries.
+- Requires `render: true` (422 otherwise — with `render: false` there is
+  no page to act on). Credentials belong in [sessions](#sessions), not
+  in actions; there is deliberately no `eval_js`.
+- An action's worst-case cost is budgeted against the page-task ceiling,
+  like `wait_for_selector`.
+
+---
+
 ### 12) Proxies (CyberYozh)
 
 Set `CYBERYOZH_API_KEY` in `.env`, then:
@@ -549,6 +621,7 @@ python geo_scraping.py
 | `screenshot` | boolean | `false` | Include full-page screenshot as base64 (triggers a scroll pass for lazy images when assets are not blocked) |
 | `stealth` | boolean | `true` | Apply anti-detection patches (`navigator.webdriver`, WebGL vendor/renderer). The UA, platform and other navigator getters are aligned natively (CDP / real engine) so their `.toString()` stays native — not JS-patched |
 | `extract` | object | — | Structured extraction rules |
+| `actions` | array | — | Up to 15 interactions (`click`, `fill`, `type_text`, `press_key`, `hover`, `select_option`, `check`, `scroll`, `wait_for_selector`, `wait_for_timeout`) run on the rendered page after `wait_for_selector`, before extraction/screenshot. Fields are checked per op (see [11b](#11b-page-actions-dismiss-banners-scroll-click-load-more)). `optional: true` (default) skips an element not found or not actionable within its `timeout_ms` (`warnings` says so); `optional: false` fails the scrape. Requires `render: true`. No `eval_js`, no credentials |
 
 ### ExtractRule
 
@@ -895,6 +968,53 @@ engine's autocorrect, or Bing's cached page for someone else's query) carries
 a `serp_query_mismatch` warning next to its results — counts only, never the
 page's text.
 
+## Contents
+
+`POST /api/v1/contents` reads up to 20 URLs in one **synchronous** call and
+returns each page's text -- no `job_id` to poll. The pages are ordinary scrapes
+on the same worker pool; the call waits for them the way `/search` does.
+
+```bash
+curl -s localhost:8000/api/v1/contents \
+  -H 'content-type: application/json' \
+  -d '{"urls": ["https://example.com/", "https://www.iana.org/help/example-domains"],
+       "max_characters": 5000}'
+```
+
+Request fields: `urls` (1-20, required), `content` (`markdown`, the default, or
+`fit_markdown` -- the page with navigation and boilerplate pruned),
+`max_characters` (per page, in characters; default 20000, `null` for whole
+pages), `timeout_s` (how long the call waits, in seconds: 180 by default and at
+most, as long as `/search` waits), and `scrape_options`, applied to every page.
+The endpoint decides what each page produces, so `scrape_options` may only steer
+how a page is fetched and how its text is built: `render`, `wait_until`,
+`wait_for_selector`, `timeout_ms`, `device`, `viewport`, `headers` and `cookies`
+(with URLs on several hosts, no `headers` and only cookies that name their
+`domain`: one site's credentials would otherwise go to all of them), the proxy
+fields, `max_retries`, `block_assets`, `markdown_options` (without `citations`,
+whose references it does not return; `only_main_content` applies to `markdown`
+only, `fit_markdown` prunes the full page), the browser and fingerprint fields
+and `warmup`. Any other top-level key -- `formats`, `raw_html`, `screenshot`,
+`extract`, `session_id` (a session's pages run one after another, past any wait
+here: use `/scrape/pages`), the internal preset fields, unknown keys -- is
+refused with a 422 that points at the key, before anything is queued; keys
+inside a nested option follow `/scrape/page`'s rules.
+
+Response: `{results: [{url, status, content, characters, truncated,
+status_code, final_url, error, warnings, request_id}], took_ms, warnings}`, one
+result per URL in request order. `url` is the address as scraped, normalized by
+validation, so match results to `urls` by position. `status` is `ok`, `failed`
+(the page did not load, answered an HTTP error, or has no text; `error` says
+which, `warnings` has the rest, and any text the page did produce -- an error
+or challenge page -- still comes back) or
+`unfinished` (no result within the wait; the page may still be running) --
+treat any other value as a failure.
+`truncated` is true when a page was cut to `max_characters`, and `characters`
+is its full length. The call answers 503 `queue_full` when the queue is
+saturated. Each call that queues its pages logs one `contents.served` event
+with the count of each status (a warning when a page went unread, or none was
+read), and a full queue logs `contents.queue_full`.
+
 ## MCP Integration
 
 Yozh Scraper exposes an explicit **allowlist** of its API tools via the
@@ -913,6 +1033,11 @@ callable by any client that can reach the port. That is why the list is
 explicit rather than "everything except a few". Session operations and
 `resolve_proxy` are gated behind `SERVICE_TOKEN` and never advertised.
 
+New request fields appear in the existing scrape tools automatically: the
+schemas regenerate from the pydantic models, and the allowlist names routes,
+not fields. `actions` (see [11b](#11b-page-actions-dismiss-banners-scroll-click-load-more))
+is therefore already callable over MCP.
+
 ### Available MCP tools
 
 The table below is a summary; `MCP_TOOLS` is the source of truth.
@@ -922,10 +1047,37 @@ The table below is a summary; `MCP_TOOLS` is the source of truth.
 | `run_scrape_page` | Scrape a single page (supports `formats` incl. markdown), returns `job_id` |
 | `run_scrape_pages` | Scrape multiple pages in batch, returns `job_id` |
 | `run_search` | Web search (SERP + optional scrape), returns results inline |
+| `fetch_contents` | The markdown of up to 20 URLs, returned inline (`POST /api/v1/contents`) |
 | `get_job_status` | Poll job status by `job_id` |
 | `get_job_result` | Fetch results for a job (partial snapshot with `null` slots while running) |
 | `cancel_scrape_job` | Soft-cancel a running job |
 | `health` | Health check |
+
+### For agents: `/mcp/agent`
+
+`/mcp` is the whole toolbox: over 100 KB of tool schema, most of it job
+polling, preset management and proxy/fingerprint knobs. An agent that should
+only read the web carries all of that in its context on every turn. Point it
+at **`/mcp/agent`** instead: two tools in a few KB, both answering in the call.
+
+| Tool | Title | Takes |
+|------|-------|-------|
+| `run_search` | Search the web | `query`, `engine`, `locale`, `limit` |
+| `fetch_contents` | Read web pages | `urls`, `content`, `max_characters`, `timeout_s` |
+
+Each tool is named by its route's summary, described by its docstring and
+marked read-only and open-world, and takes only the fields above: any other is
+refused before the route runs, so a page the agent reads cannot talk it into
+`scrape: true, limit: 50` over a chosen proxy. A client that needs
+`scrape_options`, proxies or `scrape` uses `/mcp`. `AGENT_MCP_TOOLS` in
+[`src/app.py`](app.py) is the source of truth, under the same allowlist rules
+as `MCP_TOOLS`. It carries no authentication either. Every tool call on either
+server, refused ones included, logs an `mcp.tool_call` event: the server it came
+in on, the tool, the outcome and the time.
+
+Many MCP clients give up on a call after 60 seconds, and `fetch_contents`
+waits up to 180 s by default: pass `timeout_s` under the client's limit to get
+`unfinished` pages back instead of an error.
 
 ### Claude Code
 
@@ -957,8 +1109,8 @@ export ANTHROPIC_API_KEY=sk-ant-...
 python ../examples/agent.py
 ```
 
-See [`../examples/agent.py`](../examples/agent.py) — a chat agent that handles
-the full job lifecycle: submit → poll → fetch → summarize.
+See [`../examples/agent.py`](../examples/agent.py) — a chat agent on
+`/mcp/agent` that searches and reads pages in single calls, no job polling.
 
 ### MCP Inspector (debug UI)
 

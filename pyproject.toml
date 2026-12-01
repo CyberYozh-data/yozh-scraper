@@ -32,6 +32,8 @@ files = [
     # A security module that is not type-checked is the wrong default: the
     # predicate here decides whether a request leaves the container.
     "src/security",
+    # New and clean: checked from its first commit.
+    "src/api/contents.py",
 ]
 # `files` picks what mypy checks AS SOURCES; it does not scope REPORTING.
 # Without this, mypy follows imports out of those files and reports everything

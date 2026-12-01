@@ -18,6 +18,7 @@ from typing import Any, Coroutine, TypeVar
 
 from pydantic import ValidationError
 
+from src.browser.actions import actions_budget_ms
 from src.browser.runner import (
     HTTP_BAN_STATUSES,
     HTTP_TRANSIENT_STATUSES,
@@ -30,6 +31,7 @@ from src.proxy.models import ProxyConfig
 from src.security.egress_guard import open_egress_guard
 from src.extract.resolve import BATCH_TIMEOUT_S, resolve_redirect_fields
 from src.markdown_build import apply as apply_markdown, resolve_formats
+from src.observability.log_format import url_host
 from src.queue.envelope import ScrapeEnvelope, ScrapeErr, ScrapeOk
 from src.presets.models import PresetMeta
 from src.queue.field_guards import (
@@ -157,19 +159,6 @@ def is_selector_miss(error: str | None) -> bool:
     old raw `PlaywrightError` text reached the same decision by accident.
     """
     return error is not None and error.startswith(SELECTOR_MISS_PREFIX)
-
-
-def _host_of(url: str) -> str:
-    """Host only — never the full URL.
-
-    A query string routinely carries an API key, a session token or PII, and a
-    full-URL field is unbounded cardinality besides. The whole URL stays in the
-    human message; this is the part that may be queried.
-    """
-    try:
-        return urlsplit(url).hostname or "?"
-    except ValueError:
-        return "?"
 
 
 def egress_warnings(fetch_result) -> list[str]:
@@ -326,6 +315,7 @@ def affordable_attempt_timeout_ms(
     *,
     wait_for_selector: str | None = None,
     warmup: dict[str, Any] | None = None,
+    actions: list[dict[str, Any]] | None = None,
 ) -> int | None:
     """The per-navigation budget this attempt may promise, or None if it cannot.
 
@@ -345,7 +335,11 @@ def affordable_attempt_timeout_ms(
     if warmup:
         dwell = warmup.get("dwell_ms")
         dwell_ms = settings.warmup_dwell_ms if dwell is None else int(dwell)
-    affordable = int((remaining_s * 1000 - dwell_ms) / phases)
+    # Actions run inside the same envelope but outside the per-navigation
+    # promises, so their cost is subtracted whole rather than divided.
+    affordable = int(
+        (remaining_s * 1000 - dwell_ms - actions_budget_ms(actions)) / phases
+    )
     if affordable < _MIN_ATTEMPT_TIMEOUT_MS:
         return None
     return min(configured_ms, affordable)
@@ -769,7 +763,7 @@ async def run_scrape(
         proxy_type_raw,
         proxy_pool_id,
         url,
-        extra={"event": "scrape.job.received", "url_host": _host_of(url)},
+        extra={"event": "scrape.job.received", "url_host": url_host(url)},
     )
 
     try:
@@ -814,6 +808,7 @@ async def run_scrape(
                 configured_timeout_ms,
                 wait_for_selector=request.get("wait_for_selector"),
                 warmup=request.get("warmup"),
+                actions=request.get("actions"),
             )
 
         # Deliberately free of the words a downstream consumer scans for
@@ -889,6 +884,7 @@ async def run_scrape(
                 block_webgl=request.get("block_webgl", False),
                 addons=request.get("addons"),
                 warmup=request.get("warmup"),
+                actions=request.get("actions"),
             )
 
             reported_result = (
@@ -1044,6 +1040,9 @@ async def run_scrape(
         # a proxy fault where the truth is "that target is not public".
         warnings.extend(egress_warnings(fetch_result))
         warnings.extend(ignored_field_warnings(fetch_result))
+        # Soft action outcomes (optional selector misses), phrased needle-free
+        # by the executor for exactly this list.
+        warnings.extend(fetch_result.action_warnings)
         # The last attempt's error when it is not the one being reported: the
         # reported page explains the failure, but "attempts 2-3 both failed to
         # connect" is how a broken pool becomes visible, and dropping it makes

@@ -348,10 +348,17 @@ async def _scrape_result_pages(
         )
 
 
-@router.post("", response_model=SearchResponse, operation_id="run_search")
+@router.post("", response_model=SearchResponse, operation_id="run_search", summary="Search the web")
 async def run_search(
     req: SearchRequest, store: PresetStore = Depends(get_preset_store)
 ) -> SearchResponse:
+    """Search the web and return the results, in the engine's order: a url,
+    title and snippet each.
+
+    `warnings` says when the list is short or empty for a reason, such as an
+    engine that refused the search. To read a result, pass its url to
+    POST /api/v1/contents (the fetch_contents tool).
+    """
     try:
         return await build_search(req, store=store, run_job=scrape_service.run_and_wait)
     except QueueFull as exc:

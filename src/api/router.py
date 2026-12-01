@@ -1,5 +1,6 @@
 from fastapi import APIRouter
 
+from .contents import router as contents_router
 from .health import router as health_router
 from .presets import router as presets_router
 from .proxies import router as proxies_router
@@ -21,5 +22,6 @@ router.include_router(scrape_router, prefix="/scrape")
 router.include_router(proxies_router, prefix="/proxies")
 router.include_router(presets_router, prefix="/presets")
 router.include_router(search_router, prefix="/search")
+router.include_router(contents_router, prefix="/contents")
 router.include_router(sessions_router, prefix="/sessions")
 router.include_router(queue_stats_router, prefix="/queue")

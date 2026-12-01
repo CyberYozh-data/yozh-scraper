@@ -4,6 +4,75 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.15] - 2026-12-01
+
+Agent release. Reading a page used to take a job id and a poll loop; it now
+takes one call, over REST or a slim MCP server made for agents. Scrapes gain
+page actions — dismiss a banner, scroll, click "load more" before the page is
+read — and the markdown cleaners stop deleting whole documentation sites.
+
+### Added
+
+- `POST /api/v1/contents`: the text of up to 20 URLs in one synchronous call.
+  Pages run on the same worker pool and the call waits the way `/search` does
+  (180 s; `timeout_s` may shorten it, not raise it), then returns each page's
+  markdown or fit_markdown capped at `max_characters` (default 20000), with
+  `truncated`/`characters` and a per-URL status: `ok`, `failed` (`error` says
+  which way) or `unfinished`. `scrape_options` is an allowlist of fetch and
+  text-building options; anything else — output formats, extraction,
+  screenshots, `session_id`, unknown keys — is a 422 naming the field. With
+  URLs on several hosts it takes no `headers` and only cookies that name their
+  domain. Offered over MCP as `fetch_contents`.
+- `/mcp/agent`: an MCP server to hand an agent that should read the web. `/mcp`
+  advertises 21 tools and ~115 KB of schema; `/mcp/agent` offers `run_search`
+  and `fetch_contents` in 3.4 KB, each taking only the fields an agent decides
+  and refusing any other before the route runs, marked read-only and
+  open-world. Every tool call on either server logs an `mcp.tool_call` event.
+- `actions` on `/scrape/page` and batch pages: up to 15 interactions (`click`,
+  `fill`, `type_text`, `press_key`, `hover`, `select_option`, `check`,
+  `scroll`, `wait_for_selector`, `wait_for_timeout`) run on the rendered page
+  after `wait_for_selector` and before extraction, so html, markdown,
+  screenshot and `final_url` describe the post-action page. `optional: true`
+  (default) skips an element not found or not actionable within its
+  `timeout_ms` with an `action_skipped[i]` warning; `optional: false` fails the
+  scrape with `action_failed[i]` and no retry. A required action that fails on
+  a page the block detector recognises reports the block, so the exit still
+  rotates. Fields are checked per op at submit (422 on a missing, unused or
+  unknown field); `render: true` is required; there is no `eval_js`. The
+  worst-case cost is charged against the attempt budget. See
+  `examples/actions_scraping.py` and `src/README.md` §11b.
+
+### Fixed
+
+- Every MCP tool refused an explicit `null` for a nullable field
+  (`max_characters: null`, `proxy_geo`, `session_id`, ...): fastapi-mcp 0.4
+  copies the first `anyOf` branch's type beside the `anyOf`, and calls were
+  validated against that contradiction. Both MCP servers now drop the copy.
+- `fit_markdown` scored content as boilerplate when its class merely contained
+  a boilerplate word ('ad' in `heading`, `padding`, `readme`; 'side' in
+  `inside`). Class and id are now matched per word.
+- `fit_markdown` and `only_main_content` deleted whole pages by dropping the
+  element that held them (Sphinx's `wy-grid-for-nav`, VitePress's
+  `has-sidebar`, texinfo's `div.top`). An element holding more than half of the
+  page's content is now never dropped. On 435 documentation pages
+  (`research/markdown_excerpt_recall.py`): fit_markdown recall 0.869 -> 0.964,
+  empty pages 19 -> 0; only_main_content 0.950 -> 0.966. The chain is found in
+  one walk (10 KB peak on a 21 MB page, down from 79 MB), and each build logs
+  one `markdown.built` event.
+- `only_main_content` no longer deletes `.top`/`.bottom` blocks that hold
+  prose — texinfo manual titles, Haddock declarations — while still dropping
+  back-to-top links, link bars and footers.
+
+### Changed
+
+- `taskiq` is capped below 0.13: 0.13.0 dropped a helper the latest
+  `taskiq-redis` still imports at load, so the API, the worker and the tests
+  failed to import the queue.
+- CI's test job runs on `ubuntu-24.04` instead of `ubuntu-latest`: Playwright
+  1.57 refuses to install browsers on Ubuntu 26.04.
+- scraper-tester: `proxy-addr` 2.0.7 -> 2.0.8; an Actions field on the Scrape
+  tab.
+
 ## [0.1.14] - 2026-09-26
 
 Google release. Google had stopped answering this service entirely — a 108-run

@@ -45,8 +45,9 @@ they render as empty dropdowns with a silent console rather than an error.
 
 - **Scrape Page** — full parameter set: URL, device, `wait_until`, selectors,
   timeout, custom headers, cookies, proxy type + geo, block assets, raw HTML,
-  screenshots, CSS/XPath extraction. Cancel button next to the status bar for
-  running jobs.
+  screenshots, CSS/XPath extraction, page actions (JSON array: click / fill /
+  scroll / wait ops run on the rendered page before extraction). Cancel
+  button next to the status bar for running jobs.
 - **Batch Scrape** — submit multiple URLs with shared proxy / render settings.
   Live partial results as pages complete. Same cancel button.
 - **Crawler** — start a site walk, stream progress over SSE (stats + per-page
