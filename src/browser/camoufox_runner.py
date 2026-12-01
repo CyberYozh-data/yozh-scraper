@@ -20,6 +20,7 @@ from camoufox.locales import handle_locales
 from playwright.async_api import Browser, TimeoutError as PWTimeoutError
 
 from src.browser.launch_env import browser_env
+from src.browser.actions import ActionFailure, run_actions
 from src.browser.runner import (
     DEFAULT_DESKTOP_VIEWPORT,
     FetchResult,
@@ -352,6 +353,7 @@ class CamoufoxRunner:
         block_webgl: bool = False,
         addons: list | None = None,
         warmup: dict | None = None,
+        actions: list[dict[str, Any]] | None = None,
     ) -> FetchResult:
         """Fetch a URL using a fresh Camoufox instance.
 
@@ -528,6 +530,25 @@ class CamoufoxRunner:
                             "selector %r did not appear before the deadline "
                             "for %s: %s", wait_for_selector, url, exc,
                         )
+
+                # See PlaywrightRunner.fetch: after wait_for_selector,
+                # before the read, so the captured page is the post-action
+                # one; skipped on a block landing or a selector miss because
+                # that page is not the one the actions were written for. A
+                # hard failure is held until the classifier has seen the
+                # html: on a captcha page the block is the real answer.
+                action_warnings: list[str] = []
+                action_failure: ActionFailure | None = None
+                if (
+                    actions
+                    and not selector_missing
+                    and not redirected_to_block(url, page.url)
+                ):
+                    try:
+                        action_warnings = await run_actions(page, actions)
+                    except ActionFailure as exc:
+                        log.warning("scrape actions failed for %s: %s", url, exc)
+                        action_failure = exc
                 html = await read_content_settling_navigation(page)
                 final_url = page.url
                 # See PlaywrightRunner.fetch: after the read, because the read
@@ -539,6 +560,21 @@ class CamoufoxRunner:
                 fetch_ok, fetch_blocked, fetch_error = classify_fetch(
                     status_code, captcha_detected=captcha_detected
                 )
+                if action_failure is not None and fetch_ok:
+                    # See PlaywrightRunner.fetch: only a clean page reports
+                    # the action; a classified block or status stands.
+                    return FetchResult(
+                        html="",
+                        final_url=None,
+                        status_code=None,
+                        screenshot_b64=None,
+                        ok=False,
+                        error=str(action_failure),
+                        element_status="no_screenshot",
+                        applied_warmup=applied_warmup,
+                        warmup_error=warmup_error,
+                        ignored_request_fields=list(ignored_request_fields),
+                    )
                 if selector_missing:
                     fetch_ok = False
                     fetch_error = fetch_error or f"{SELECTOR_MISS_PREFIX}{wait_for_selector}"
@@ -605,6 +641,7 @@ class CamoufoxRunner:
                     warmup_error=warmup_error,
                     applied_fingerprint=fingerprint.as_meta(),
                     ignored_request_fields=list(ignored_request_fields),
+                    action_warnings=action_warnings,
                 )
         # Before the broad arm: it stringifies the exception into `error`,
         # which would put the refused host into a caller-visible message.

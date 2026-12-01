@@ -5,14 +5,9 @@ from langchain_mcp_adapters.client import MultiServerMCPClient
 from langgraph.prebuilt import create_react_agent
 from langchain_core.messages import HumanMessage, AIMessage
 
-SYSTEM_PROMPT = """You are a web scraping assistant with access to open-scraper tools.
-
-When the user asks to scrape a page:
-1. Call run_scrape_page with the target URL
-2. You will get a job_id — call get_job_status to check the status
-3. Repeat get_job_status until status is "done" or "failed"
-4. Call get_job_result to retrieve the data
-5. Show the user: URL, status code, and the main content of the page"""
+SYSTEM_PROMPT = """You are a research assistant that can search the web
+(run_search) and read pages (fetch_contents). Answer from what the pages say
+and name the URLs you used."""
 
 
 async def main():
@@ -25,7 +20,9 @@ async def main():
 
     client = MultiServerMCPClient({
         "open-scraper": {
-            "url": "http://localhost:8000/mcp",
+            # The agent surface: two tools that answer in the call. /mcp has
+            # the whole toolbox (job polling, presets, proxy knobs).
+            "url": "http://localhost:8000/mcp/agent",
             "transport": "streamable_http",
         }
     })

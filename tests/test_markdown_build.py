@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from src.markdown_build import build_markdown_outputs, resolve_formats
+from src.presets.llm.client import LLMError
 from src.schemas import MarkdownOptions
 
 ARTICLE = (
@@ -108,6 +111,59 @@ class TestBuildMarkdownOutputs:
         )
         assert out["links"] == ["https://x.com/a", "https://x.com/b", "https://x.com/c"]
         assert "<article" in out["html"]
+
+
+class TestBuildLog:
+    """Review on #141: the cleaners left no trace, so an empty fit_markdown on
+    19 of 435 pages went unseen until an offline benchmark."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("html, fmts, level, counts", [
+        (ARTICLE, {"markdown", "fit_markdown"}, "INFO", r"markdown_chars=[1-9]\d* fit_chars=[1-9]\d* "),
+        ("<html><body><nav><a href='/a'>Home</a></nav></body></html>", {"fit_markdown"}, "WARNING",
+         r"markdown_chars=- fit_chars=0 "),
+    ], ids=["both-texts", "an-empty-text"])
+    async def test_every_build_leaves_one_event(self, caplog, html, fmts, level, counts):
+        with caplog.at_level("INFO", logger="src.markdown_build"):
+            await build_markdown_outputs(html, base_url="https://x.com/a", fmts=fmts,
+                                         opts=MarkdownOptions(content_filter="pruning"))
+        [record] = [r for r in caplog.records if getattr(r, "event", None) == "markdown.built"]
+        message = record.getMessage()
+        assert record.levelname == level and record.url_host == "x.com"
+        assert f"html_chars={len(html)} " in message and re.search(counts, message)
+        assert "only_main=False fit_filter=pruning took_ms=" in message
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fmts, content_filter, llm, fit_filter", [
+        ({"markdown"}, "none", None, "-"),
+        ({"fit_markdown"}, "none", None, "pruning"),
+        ({"fit_markdown"}, "llm", "# Clean", "llm"),
+        ({"fit_markdown"}, "llm", LLMError("boom"), "pruning"),
+    ], ids=["no-fit", "defaulted", "llm", "llm-fell-back"])
+    async def test_it_names_the_filter_that_built_fit_markdown(self, caplog, mocker, fmts, content_filter, llm,
+                                                               fit_filter):
+        """Review of this PR: the filter asked for is not always the one that
+        ran -- no filter defaults to pruning, and a failed LLM falls back to it."""
+        import src.markdown_build as mb
+
+        mocker.patch.object(mb, "llm_markdown_filter", new=mocker.AsyncMock(side_effect=[llm]))
+        with caplog.at_level("INFO", logger="src.markdown_build"):
+            await build_markdown_outputs(ARTICLE, base_url="https://x.com/a", fmts=fmts,
+                                         opts=MarkdownOptions(content_filter=content_filter))
+        [record] = [r for r in caplog.records if getattr(r, "event", None) == "markdown.built"]
+        assert f" fit_filter={fit_filter} took_ms=" in record.getMessage()
+
+    @pytest.mark.asyncio
+    async def test_a_url_it_cannot_parse_does_not_cost_the_build(self, caplog):
+        """Review of this PR: the host is read for the log after every text is
+        built, and a raise there would make `apply` drop them all."""
+        html = "<html><body><h1>Title</h1><p>The body of the page.</p></body></html>"
+        with caplog.at_level("INFO", logger="src.markdown_build"):
+            out, _ = await build_markdown_outputs(html, base_url="http://[::1/x", fmts={"markdown"},
+                                                  opts=MarkdownOptions())
+        assert "The body of the page." in out["markdown"]
+        [record] = [r for r in caplog.records if getattr(r, "event", None) == "markdown.built"]
+        assert record.url_host == "?"
 
 
 class TestApplyBridge:

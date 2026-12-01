@@ -21,6 +21,7 @@ python examples/basic_scraping.py
 * **basic_scraping.py** - Simple scraping of one page
 * **batch_scraping.py** - Scraping multiple pages at the same time
 * **with_extraction_scraping.py** - Data extraction using CSS selectors
+* **actions_scraping.py** - Page actions: scroll + a hard-required click before extraction (`actions` field)
 
 ### Search engines
 * **bing_search_scraping.py** - Scraping of Bing search results (first 20 pages)
@@ -31,7 +32,7 @@ python examples/basic_scraping.py
 
 ### AI & Chat
 * **huggingface_chat_scraping.py** - Scrapping the free Huggingface chat interface
-* **agent.py** - LangChain agent with MCP integration — chat interface that scrapes pages via yozh-scraper tools
+* **agent.py** - LangChain agent with MCP integration — chat interface that searches and reads pages via `/mcp/agent`
 
 ### E-commerce
 * **ecommerce_product_scraping.py** - Scraping product cards from books.toscrape.com
@@ -62,7 +63,7 @@ You: Scrape https://example.com and tell me what's on the page
 Agent: The page is a placeholder domain maintained by IANA...
 ```
 
-The agent automatically handles the full job lifecycle: submits the scrape request, polls `get_job_status` until done, fetches results via `get_job_result`, and summarizes the content.
+It connects to `/mcp/agent`, where `run_search` and `fetch_contents` answer in the call, so the agent needs no job polling: it searches, reads the pages it picked and answers from them.
 
 ## Setting up
 

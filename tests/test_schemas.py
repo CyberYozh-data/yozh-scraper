@@ -209,6 +209,125 @@ class TestScrapeRequest:
             ScrapeRequest(url="not-a-url")
 
 
+class TestScrapeRequestActions:
+    def test_actions_default(self):
+        """No actions unless asked for."""
+        request = ScrapeRequest(url="https://example.com")
+        assert request.actions is None
+
+    def test_actions_accepted(self):
+        """A valid actions list parses into ScrapeAction models."""
+        request = ScrapeRequest(
+            url="https://example.com",
+            actions=[
+                {"op": "click", "selector": "#onetrust-accept-btn-handler"},
+                {"op": "scroll", "count": 3},
+                {"op": "wait_for_timeout", "ms": 250},
+            ],
+        )
+        assert request.actions is not None
+        assert request.actions[0].op == "click"
+        # The headline use is "banner that may not exist".
+        assert request.actions[0].optional is True
+        assert request.actions[1].count == 3
+
+    def test_actions_require_render(self):
+        """No rendered page, no interactions: render=false is a plain HTTP GET."""
+        with pytest.raises(ValidationError, match="actions require render=true"):
+            ScrapeRequest(
+                url="https://example.com",
+                render=False,
+                actions=[{"op": "click", "selector": "a"}],
+            )
+
+    def test_actions_rejected_on_legacy_wap(self):
+        """legacy_wap forces render=false, so actions are refused there too."""
+        with pytest.raises(ValidationError, match="actions require render=true"):
+            ScrapeRequest(
+                url="https://example.com",
+                device="legacy_wap",
+                render=False,
+                actions=[{"op": "click", "selector": "a"}],
+            )
+
+    def test_actions_capped_at_fifteen(self):
+        with pytest.raises(ValidationError, match="at most 15"):
+            ScrapeRequest(
+                url="https://example.com",
+                actions=[{"op": "scroll"}] * 16,
+            )
+
+    def test_actions_unknown_op(self):
+        with pytest.raises(ValidationError):
+            ScrapeRequest(
+                url="https://example.com",
+                actions=[{"op": "eval_js", "selector": "a"}],
+            )
+
+    def test_actions_bounds(self):
+        """Per-action budget / dwell / count limits, each on an op that
+        reads the field so the bound is what rejects it."""
+        for bad in (
+            {"op": "click", "selector": "a", "timeout_ms": 99},
+            {"op": "click", "selector": "a", "timeout_ms": 30_001},
+            {"op": "wait_for_timeout", "ms": -1},
+            {"op": "wait_for_timeout", "ms": 30_001},
+            {"op": "scroll", "count": 0},
+            {"op": "scroll", "count": 51},
+        ):
+            with pytest.raises(ValidationError):
+                ScrapeRequest(url="https://example.com", actions=[bad])
+
+    @pytest.mark.parametrize("action, message", [
+        ({"op": "click"}, "click requires selector"),
+        ({"op": "fill", "selector": "#q"}, "fill requires value"),
+        ({"op": "press_key", "selector": "#q"}, "press_key requires key"),
+        ({"op": "wait_for_timeout"}, "wait_for_timeout requires ms"),
+        ({"op": "click", "selector": ""}, "at least 1 character"),
+    ])
+    def test_missing_fields_are_a_422_not_a_worker_failure(self, action, message):
+        """Caught at submit, not after the navigation and proxy are paid for."""
+        with pytest.raises(ValidationError, match=message):
+            ScrapeRequest(url="https://example.com", actions=[action])
+
+    @pytest.mark.parametrize("action, message", [
+        ({"op": "click", "selector": "#a", "timeout": 10_000}, "Extra inputs"),
+        ({"op": "click", "selector": "#a", "value": "x"}, "click does not use value"),
+        ({"op": "wait_for_timeout", "ms": 100, "timeout_ms": 500}, "does not use timeout_ms"),
+        ({"op": "scroll", "selector": "#list", "count": 3}, "scroll does not use count"),
+        ({"op": "scroll", "timeout_ms": 500}, "scroll does not use timeout_ms"),
+    ])
+    def test_fields_the_op_ignores_are_rejected(self, action, message):
+        """A typo'd or misplaced field would otherwise run on the default."""
+        with pytest.raises(ValidationError, match=message):
+            ScrapeRequest(url="https://example.com", actions=[action])
+
+    def test_actions_survive_the_redis_round_trip(self):
+        """The job spec is stored as model_dump(mode="json"), which spells
+        every unset field as null; the worker must still accept it."""
+        request = ScrapeRequest(
+            url="https://example.com",
+            actions=[
+                {"op": "click", "selector": "#a"},
+                {"op": "scroll", "selector": "#list", "timeout_ms": 500},
+                {"op": "wait_for_timeout", "ms": 100},
+            ],
+        )
+        dumped = request.model_dump(mode="json")
+        assert ScrapeRequest.model_validate(dumped).actions == request.actions
+
+    def test_actions_compose_with_camoufox_and_session_options(self):
+        """Actions run on a Playwright page on every engine that renders."""
+        request = ScrapeRequest(
+            url="https://example.com",
+            browser_engine="camoufox",
+            humanize=True,
+            actions=[{"op": "scroll", "count": 2}],
+        )
+        assert request.actions is not None
+        assert request.actions[0].count == 2
+
+
 class TestScrapeMeta:
     def test_scrape_meta(self):
         """ScrapeMeta model"""

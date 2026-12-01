@@ -62,6 +62,10 @@ MIRRORED_MODELS = (
 # A new scraper field fails this test until it is mirrored or listed, which is
 # the whole point: the choice becomes explicit instead of silent.
 NOT_FORWARDED = {
+    # Per-page interactions are a single-page concern: the crawler walks a
+    # site on a fixed recipe, and an `actions` list keyed to one page's
+    # banner/DOM would be wrong on every other page it visits.
+    "actions",
     "addons",
     "block_webgl",
     "browser_engine",

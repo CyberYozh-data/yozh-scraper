@@ -8,6 +8,7 @@ worker subprocess once the rendered HTML is in hand.
 from __future__ import annotations
 
 import logging
+import time
 
 from src.extract.markdown import (
     convert_links_to_citations,
@@ -16,6 +17,7 @@ from src.extract.markdown import (
     only_main_content,
     prune_html,
 )
+from src.observability.log_format import url_host
 from src.presets.llm.client import LLMError
 from src.presets.llm.markdown_filter import llm_markdown_filter
 from src.schemas import MarkdownOptions
@@ -83,6 +85,7 @@ async def build_markdown_outputs(
     Returns (outputs, warnings). Never raises on filter failure — it degrades
     and records a warning, because the scrape itself already succeeded.
     """
+    started = time.perf_counter()
     outputs: dict = {}
     warnings: list[str] = []
     main_html = only_main_content(html) if opts.only_main_content else html
@@ -100,8 +103,9 @@ async def build_markdown_outputs(
             outputs["markdown_references"] = references
         outputs["markdown"] = markdown
 
+    fit_filter = "-"
     if "fit_markdown" in fmts:
-        outputs["fit_markdown"] = await _build_fit_markdown(
+        outputs["fit_markdown"], fit_filter = await _build_fit_markdown(
             html, base_url=base_url, opts=opts, warnings=warnings
         )
 
@@ -111,12 +115,31 @@ async def build_markdown_outputs(
     if "links" in fmts:
         outputs["links"] = extract_links(html, base_url)
 
+    _log_built(html, outputs, only_main=opts.only_main_content, fit_filter=fit_filter, base_url=base_url,
+               took_ms=int((time.perf_counter() - started) * 1000))
     return outputs, warnings
+
+
+def _log_built(html: str, outputs: dict, *, only_main: bool, fit_filter: str, base_url: str,
+               took_ms: int) -> None:
+    """One `markdown.built` event per finished build: the source's length and
+    each text's, the mode, the filter that built fit_markdown and the time -- a
+    warning when a text came back empty, the failure that went unseen on 19 of
+    435 WebCode pages until an offline run found it."""
+    lengths = {key: len(outputs[key]) for key in ("markdown", "fit_markdown") if key in outputs}
+    log.log(
+        logging.WARNING if 0 in lengths.values() else logging.INFO,
+        "markdown built html_chars=%d markdown_chars=%s fit_chars=%s only_main=%s fit_filter=%s took_ms=%d",
+        len(html), lengths.get("markdown", "-"), lengths.get("fit_markdown", "-"), only_main, fit_filter,
+        took_ms, extra={"event": "markdown.built", "url_host": url_host(base_url)},
+    )
 
 
 async def _build_fit_markdown(
     html: str, *, base_url: str, opts: MarkdownOptions, warnings: list[str]
-) -> str:
+) -> tuple[str, str]:
+    """fit_markdown and the filter that built it: the LLM's, or pruning --
+    asked for, defaulted to or fallen back on."""
     content_filter = opts.content_filter
     if content_filter == "none":
         content_filter = "pruning"
@@ -128,7 +151,7 @@ async def _build_fit_markdown(
                 html,
                 model=opts.filter_model or settings.default_llm_model,
                 instruction=opts.filter_instruction,
-            )
+            ), "llm"
         except LLMError as exc:
             log.warning(
                 "llm content_filter failed for %s (%s); falling back to pruning",
@@ -143,4 +166,4 @@ async def _build_fit_markdown(
         ignore_links=opts.ignore_links,
         ignore_images=opts.ignore_images,
         body_width=opts.body_width,
-    )
+    ), "pruning"

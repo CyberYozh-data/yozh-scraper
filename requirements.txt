@@ -32,6 +32,11 @@ python-socks[asyncio]>=2.8
 # Same shape as the mcp<2 bound below and for the same reason: a floor alone
 # lets a breaking major in on the next clean install or image build.
 litellm>=1.83.7,<1.98
-taskiq>=0.11
+# taskiq 0.13.0 (2026-09-26) dropped taskiq.compat.model_dump, which the latest
+# taskiq-redis (1.2.3) still imports at module load: `import taskiq_redis`
+# raises, so the API, the worker and every test importing the queue fail.
+# 0.12.6 is what the running images carry. Lift the cap once a taskiq-redis
+# release imports on 0.13.
+taskiq>=0.11,<0.13
 taskiq-redis>=1.0
 redis>=5.0

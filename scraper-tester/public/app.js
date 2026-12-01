@@ -1078,6 +1078,25 @@ function buildScrapePayload() {
   const waitSelector = document.getElementById('s-wait-selector').value.trim();
   if (waitSelector) payload.wait_for_selector = waitSelector;
 
+  // Actions — interactions on the rendered page (dismiss banners, scroll,
+  // click "load more"), run after wait_for_selector, before extraction.
+  // Scrape tab only; parsed here so a malformed array never reaches the API.
+  const actionsText = document.getElementById('s-actions')?.value.trim();
+  if (actionsText) {
+    let actions;
+    try {
+      actions = JSON.parse(actionsText);
+    } catch (e) {
+      alert(`Actions is not valid JSON: ${e.message}`);
+      return null;
+    }
+    if (!Array.isArray(actions)) {
+      alert('Actions must be a JSON array of action objects, e.g. [{"op":"click","selector":"#banner"}]');
+      return null;
+    }
+    if (actions.length) payload.actions = actions;
+  }
+
   // Proxy (type / pool / legacy geo / premium generator) — single source of
   // truth shared with the other tabs. Returns false after alerting on a missing
   // pool id; the Scrape tab has no "default (preset)" sentinel so null can't
@@ -2202,7 +2221,8 @@ async function mcpPost(body, sessionId) {
   if (mcpTarget() === 'crawler') {
     url = `${crawlerUrl()}/mcp`;
   } else {
-    url = '/proxy/mcp';
+    // scraper-agent: /mcp/agent, the two-tool surface an agent is handed.
+    url = mcpTarget() === 'scraper-agent' ? '/proxy/mcp/agent' : '/proxy/mcp';
     headers['x-scraper-target'] = scraperUrl();
   }
 

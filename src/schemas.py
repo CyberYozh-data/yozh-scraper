@@ -1,7 +1,7 @@
 from __future__ import annotations
 import re
 from typing import Any, Literal, Dict
-from pydantic import BaseModel, Field, HttpUrl, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator, model_validator
 
 # Single source of truth for extraction models. `FieldRule`/`ExtractRule`
 # (and `PostProcess`) live in src.extract.models — the worker validates the
@@ -257,6 +257,96 @@ class MarkdownOptions(BaseModel):
 RESOLVE_REDIRECTS_MAX_FIELDS = 8
 RESOLVE_REDIRECTS_MAX_LINKS = 20
 
+ScrapeActionOp = Literal[
+    "click",
+    "fill",
+    "type_text",
+    "press_key",
+    "hover",
+    "select_option",
+    "check",
+    "scroll",
+    "wait_for_selector",
+    "wait_for_timeout",
+]
+
+_SELECTOR_ONLY = (("selector",), ("selector", "timeout_ms"))
+_SELECTOR_VALUE = (("selector", "value"), ("selector", "value", "timeout_ms"))
+# op -> (fields it requires, every field it reads). `op` and `optional` are
+# accepted on every op. `scroll` reads a different set depending on whether
+# it targets an element; `ScrapeAction._fields_fit_the_op` resolves that.
+_ACTION_FIELDS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "click": _SELECTOR_ONLY,
+    "hover": _SELECTOR_ONLY,
+    "check": _SELECTOR_ONLY,
+    "wait_for_selector": _SELECTOR_ONLY,
+    "fill": _SELECTOR_VALUE,
+    "type_text": _SELECTOR_VALUE,
+    "select_option": _SELECTOR_VALUE,
+    "press_key": (("selector", "key"), ("selector", "key", "timeout_ms")),
+    "wait_for_timeout": (("ms",), ("ms",)),
+    "scroll": ((), ("count", "ms")),
+}
+_SCROLL_TO_ELEMENT_FIELDS = ("selector", "timeout_ms")
+
+
+class ScrapeAction(BaseModel):
+    """One interaction run on the rendered page, after `wait_for_selector`
+    and before extraction.
+
+    Field names and semantics deliberately mirror `LoginStep`
+    (src/sessions/models.py) so the repo keeps ONE step-DSL convention.
+    `goto` and `$creds_` substitution are intentionally absent: navigation
+    is the top-level `url`'s job and credentials belong to sessions. No
+    `eval_js` either — same security stance as the login DSL: public input
+    APIs only.
+
+    Stricter than `LoginStep` on purpose: unknown names and fields the op
+    ignores are a 422 at submit time. Otherwise `{"timeout": 10000}` runs
+    on the 5s default and a `fill` without `value` is only found out in the
+    worker, after the navigation and the proxy were already paid for.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    op: ScrapeActionOp
+    selector: str | None = Field(default=None, min_length=1)
+    # fill/type_text text; select_option option value.
+    value: str | None = None
+    # press_key key, e.g. "Enter".
+    key: str | None = Field(default=None, min_length=1)
+    timeout_ms: int | None = Field(default=None, ge=100, le=30_000)
+    # wait_for_timeout length / scroll dwell, in ms.
+    ms: int | None = Field(default=None, ge=0, le=30_000)
+    # scroll wheel steps.
+    count: int | None = Field(default=None, ge=1, le=50)
+    # True (default): an element not found or not actionable within
+    # timeout_ms is skipped with a warning. False: the whole scrape fails.
+    # The headline use is "banner that may not exist", so optional is the
+    # right default.
+    optional: bool = True
+
+    @model_validator(mode="after")
+    def _fields_fit_the_op(self) -> "ScrapeAction":
+        required, read = _ACTION_FIELDS[self.op]
+        if self.op == "scroll" and self.selector is not None:
+            read = _SCROLL_TO_ELEMENT_FIELDS
+        # By value, not `model_fields_set`: the job spec round-trips through
+        # Redis as `model_dump(mode="json")`, which spells every unset field
+        # as an explicit null.
+        given = {
+            name
+            for name in ("selector", "value", "key", "timeout_ms", "ms", "count")
+            if getattr(self, name) is not None
+        }
+        missing = [name for name in required if name not in given]
+        if missing:
+            raise ValueError(f"{self.op} requires {', '.join(missing)}")
+        unused = sorted(given.difference(read))
+        if unused:
+            raise ValueError(f"{self.op} does not use {', '.join(unused)}")
+        return self
+
 
 class ScrapeRequest(BaseModel):
     url: HttpUrl
@@ -478,6 +568,16 @@ class ScrapeRequest(BaseModel):
             f"most {RESOLVE_REDIRECTS_MAX_LINKS} stubs per request are resolved."
         ),
     )
+    actions: list[ScrapeAction] | None = Field(
+        default=None,
+        max_length=15,
+        description=(
+            "Interactions run on the rendered page after wait_for_selector, "
+            "before extraction/screenshot. Dismiss a cookie banner, click "
+            "'load more', scroll lazy content into view. Requires render=true. "
+            "Credentials belong in sessions, not actions."
+        ),
+    )
     preset_meta: PresetMeta | None = Field(
         default=None,
         description=(
@@ -589,6 +689,20 @@ class ScrapeRequest(BaseModel):
         ):
             raise ValueError(
                 "prem_proxy_options.zip is mutually exclusive with proxy_geo.region/city"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_actions(self) -> "ScrapeRequest":
+        # `render` IS `java_script_enabled` on the context: with render=false
+        # there is no page to act on at all — the fetch is a plain HTTP GET.
+        # device='legacy_wap' already forces render=false, so it is covered
+        # by this same check.
+        if self.actions and self.render is False:
+            raise ValueError(
+                "actions require render=true: there is no rendered page to "
+                "interact with when render=false (the fetch is a plain HTTP "
+                "GET). Drop the actions or enable rendering."
             )
         return self
 
@@ -862,4 +976,94 @@ class SearchResponse(BaseModel):
     count: int
     results: list[SearchResult]
     took_ms: int = 0  # wall-clock time of the search (SERP + optional scrapes)
+    warnings: list[str] = Field(default_factory=list)
+
+
+# POST /api/v1/contents answers synchronously: a few pages fit in one worker
+# pool's wait, a hundred do not (use /scrape/pages and poll).
+CONTENTS_MAX_URLS = 20
+# How long /contents waits for its pages, by default and at most: as long as
+# /search waits as shipped (the page-task ceiling plus queue slack). A longer
+# hold only widens the window in which a front proxy gives up on the call while
+# its pages run on.
+CONTENTS_MAX_WAIT_S = 180
+
+
+class ContentsRequest(BaseModel):
+    urls: list[HttpUrl] = Field(
+        ..., min_length=1, max_length=CONTENTS_MAX_URLS,
+        description=f"Pages to read, 1-{CONTENTS_MAX_URLS}; results come back in this order.",
+    )
+    content: Literal["markdown", "fit_markdown"] = Field(
+        default="markdown",
+        description=(
+            "Which text to return: the page as markdown, or fit_markdown -- the "
+            "same with low-relevance blocks (navigation, boilerplate) pruned."
+        ),
+    )
+    max_characters: int | None = Field(
+        default=20_000, ge=1,
+        description=(
+            "Cap on each page's returned text, in characters (code points); "
+            "`truncated` says a page was cut and `characters` how long it was. "
+            "null returns whole pages."
+        ),
+    )
+    timeout_s: float | None = Field(
+        default=None, gt=0, le=CONTENTS_MAX_WAIT_S,
+        description=(
+            f"How long the call waits for the pages, in seconds: {CONTENTS_MAX_WAIT_S} "
+            "by default and at most, as long as /search waits. A page not done "
+            "by then comes back `unfinished`."
+        ),
+    )
+    scrape_options: Dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "Applied to every page: the ScrapeRequest fields that steer how a "
+            "page is fetched and how its text is built -- render, wait_until, "
+            "wait_for_selector, timeout_ms, device, viewport, headers and "
+            "cookies (with pages on several hosts, no headers and only cookies "
+            "that name their domain), the proxy fields, max_retries, block_assets, "
+            "markdown_options (without citations; its only_main_content applies "
+            "to markdown only, fit_markdown prunes the full page), the browser "
+            "and fingerprint fields, warmup. Any other top-level key (output formats, extract, "
+            "screenshots, internal fields, unknown keys) is refused with 422; "
+            "keys inside a nested option follow /scrape/page's rules."
+        ),
+    )
+
+
+class ContentsResult(BaseModel):
+    url: str = Field(
+        description=(
+            "The requested URL as scraped, normalized by validation (lower-case "
+            "host, default port dropped, `/` path added): match results to "
+            "`urls` by position, not by string."
+        ),
+    )
+    status: str = Field(
+        description=(
+            "ok | failed (the page did not load, answered an HTTP error, or has "
+            "no text; `error` says which, and any text it did produce -- an "
+            "error or challenge page -- still comes back) | unfinished (no result "
+            "within the wait; the page may still be running). Open-ended: treat "
+            "any other value as a failure."
+        ),
+    )
+    content: str | None = None
+    characters: int | None = Field(
+        default=None, description="Length of the whole page's text before any cap, in characters (code points).",
+    )
+    truncated: bool = False
+    status_code: int | None = None
+    final_url: str | None = None
+    error: str | None = Field(default=None, description="Why a page is not ok.")
+    warnings: list[str] = Field(default_factory=list)
+    request_id: str | None = None
+
+
+class ContentsResponse(BaseModel):
+    results: list[ContentsResult]
+    took_ms: int
     warnings: list[str] = Field(default_factory=list)

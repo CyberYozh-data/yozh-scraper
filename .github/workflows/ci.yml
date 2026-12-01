@@ -90,7 +90,12 @@ jobs:
         working-directory: yozh-crawler
 
   test:
-    runs-on: ubuntu-latest
+    # Pinned, not ubuntu-latest: playwright==1.57 (pinned to match the deployed
+    # v1.57.0-jammy image) ships browser builds and `--with-deps` package lists
+    # only for the Ubuntu releases it knew of. When ubuntu-latest rolled to
+    # 26.04, `playwright install` refused the OS and the job died before a test
+    # ran. Move this together with the Playwright bump, not before.
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5

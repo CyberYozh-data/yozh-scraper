@@ -128,6 +128,21 @@
           <input id="s-wait-selector" type="text" placeholder="h1 (optional)" />
         </div>
 
+        <div class="field">
+          <label style="display:flex;align-items:center;gap:0.35rem">
+            Actions (JSON array)
+            <span class="info-icon" tabindex="0">
+              i
+              <div class="info-tooltip">
+                <div>Interactions run on the rendered page <b>after</b> the wait-for-selector, <b>before</b> extraction — dismiss cookie banners, click "load more", scroll lazy content into view. The response (HTML, markdown, screenshot, final_url) describes the post-action page.</div>
+                <div>Ops: <code>click</code>, <code>fill</code>, <code>type_text</code>, <code>press_key</code>, <code>hover</code>, <code>select_option</code>, <code>check</code>, <code>scroll</code>, <code>wait_for_selector</code>, <code>wait_for_timeout</code>. Fields: <code>selector</code>, <code>value</code>, <code>key</code>, <code>timeout_ms</code>, <code>ms</code>, <code>count</code>, <code>optional</code>.</div>
+                <div><code>optional: true</code> (default) skips an action whose element is not found or not actionable (hidden, covered, disabled) within its <code>timeout_ms</code> (a warning says so); <code>optional: false</code> fails the scrape. Each op takes only its own fields — an unknown or unused field is rejected. Requires JS Render.</div>
+              </div>
+            </span>
+          </label>
+          <textarea id="s-actions" rows="3" placeholder='[{"op":"click","selector":"#onetrust-accept-btn-handler"},{"op":"scroll","count":3}] (optional)' style="resize:vertical;font-family:var(--font-mono,monospace);font-size:12px"></textarea>
+        </div>
+
         <div class="field-row">
           <div class="field">
             <label>Browser engine</label>
@@ -1470,6 +1485,7 @@
           <h2 style="border:none;padding:0;margin:0;flex:0 0 auto">MCP Tools</h2>
           <select id="mcp-target" style="flex:0 0 160px">
             <option value="scraper">Scraper (8000)</option>
+            <option value="scraper-agent">Scraper, agent tools</option>
             <option value="crawler">Crawler (8001)</option>
           </select>
         </div>

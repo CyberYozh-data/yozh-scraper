@@ -25,6 +25,7 @@ from playwright_stealth import Stealth
 from src.browser.launch_env import browser_env
 from src.browser.page_io import read_content_settling_navigation
 from src.browser.teardown import TEARDOWN_TIMEOUT_S as _TEARDOWN_TIMEOUT_S, close_quietly
+from src.browser.actions import ActionFailure, run_actions
 from src.proxy.models import ProxyConfig
 from src.proxy.socks_bridge import open_socks_to_http_bridge
 from src.security.egress_guard import open_egress_guard
@@ -918,6 +919,11 @@ class FetchResult:
     # worker log the caller cannot read is not an answer -- the same argument
     # `field_guards` makes for a substituted field.
     ignored_request_fields: list[str] = field(default_factory=list)
+    # Soft action outcomes (`optional` selector misses), phrased without the
+    # needles downstream consumers scan warnings for. Empty when no actions
+    # ran, when they all succeeded, or on every failure path — a hard action
+    # failure reports through `error`, not here.
+    action_warnings: list[str] = field(default_factory=list)
 
 
 class PlaywrightRunner:
@@ -1291,6 +1297,7 @@ class PlaywrightRunner:
         block_webgl: bool = False,
         addons: list[str] | None = None,
         warmup: dict | None = None,
+        actions: list[dict[str, Any]] | None = None,
     ) -> FetchResult:
         # Derived here rather than round-tripped through the context: `headers`
         # is right there, and a stash the reader defaults to "nothing dropped"
@@ -1484,6 +1491,32 @@ class PlaywrightRunner:
                         wait_for_selector, url, exc,
                     )
 
+            # Caller-supplied interactions, after wait_for_selector and
+            # before the read: extraction, markdown, screenshots and
+            # final_url all see the post-action page. Skipped on a block
+            # landing and after a selector miss: either way the page is not
+            # the content the actions were written for (usually an
+            # interstitial), the classifier below already fails the fetch,
+            # and every action would spend its whole budget finding that out.
+            # `read_content_settling_navigation` below waits out a
+            # navigation an action started, so a click-through is re-checked
+            # by assert_page_public exactly like a meta-refresh.
+            action_warnings: list[str] = []
+            action_failure: ActionFailure | None = None
+            if (
+                actions
+                and not selector_missing
+                and not redirected_to_block(url, page.url)
+            ):
+                try:
+                    action_warnings = await run_actions(page, actions)
+                except ActionFailure as exc:
+                    # Not returned yet: a required action that cannot run on
+                    # a captcha page is a block, and only the classifier
+                    # below can tell that from the html. The raw Playwright
+                    # text stays in this log line only.
+                    log.warning("scrape actions failed for %s: %s", url, exc)
+                    action_failure = exc
             html = await read_content_settling_navigation(page)
             final_url = page.url
             # AFTER the read, not before. The landing check above is a snapshot
@@ -1502,6 +1535,22 @@ class PlaywrightRunner:
             fetch_ok, fetch_blocked, fetch_error = classify_fetch(
                 status_code, captcha_detected=captcha_detected
             )
+            if action_failure is not None and fetch_ok:
+                # A clean page that refused a required action. html="": the
+                # page state is not what the caller asked for, and the fixed,
+                # needle-free error ends the retries. When the classifier
+                # found a reason (block, retryable status) that reason stands
+                # instead — it is why the action failed, and it is what the
+                # retry loop has to see to rotate.
+                return _with_applied(FetchResult(
+                    html="",
+                    final_url=None,
+                    status_code=None,
+                    screenshot_b64=None,
+                    ok=False,
+                    error=str(action_failure),
+                    element_status="no_screenshot",
+                ))
             if selector_missing:
                 # A page that never grew the requested selector is incomplete,
                 # so it never counts as ok. Keep whatever reason the classifier
@@ -1541,6 +1590,7 @@ class PlaywrightRunner:
                 storage_state=new_storage_state,
                 element_status=element_status,
                 blocked=fetch_blocked,
+                action_warnings=action_warnings,
             ))
 
         # Before the broad arms: they stringify the exception into `error`,

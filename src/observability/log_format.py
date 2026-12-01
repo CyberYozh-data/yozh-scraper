@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import logging
 from typing import Any
+from urllib.parse import urlsplit
 
 from src.observability.log_context import CONTEXT_FIELDS
 
@@ -28,6 +29,20 @@ from src.observability.log_context import CONTEXT_FIELDS
 # about what may reach a log; there is no path that bypasses it.
 _BASE_FIELDS = ("event", "url_host")
 _EMITTABLE = (*_BASE_FIELDS, *CONTEXT_FIELDS)
+
+
+def url_host(url: str) -> str:
+    """The `url_host` field's value: the host only, never the full URL.
+
+    A query string routinely carries an API key, a session token or PII, and a
+    full-URL field is unbounded cardinality besides. The whole URL stays in the
+    human message; this is the part that may be queried. "?" when there is no
+    host or the URL does not parse: a log line must never raise.
+    """
+    try:
+        return urlsplit(url).hostname or "?"
+    except ValueError:
+        return "?"
 
 # A traceback is kept as one escaped string rather than a nested structure: it
 # stays greppable, and it cannot turn one incident into a thousand-line record.

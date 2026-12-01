@@ -55,6 +55,55 @@ def test_an_explicit_dwell_is_charged_instead_of_the_default():
     ) == 3_000
 
 
+def test_actions_cost_is_subtracted_before_the_phase_division():
+    """Actions run inside the attempt envelope but outside the per-navigation
+    promises, so their worst-case cost comes off the top whole: two clicks at
+    the 5s default plus a 2s settle is 12s a navigation must not also spend.
+    """
+    assert affordable_attempt_timeout_ms(
+        60.0, 90_000,
+        actions=[
+            {"op": "click", "selector": "#a"},
+            {"op": "click", "selector": "#b"},
+            {"op": "wait_for_timeout", "ms": 2000},
+        ],
+    ) == 60_000 - (5_000 + 5_000 + 2_000)
+
+
+def test_a_scroll_is_charged_at_count_times_dwell():
+    assert affordable_attempt_timeout_ms(
+        60.0, 90_000, actions=[{"op": "scroll", "count": 4, "ms": 100}],
+    ) == 60_000 - 400
+    # count defaults to 3, dwell to the executor's SCROLL_DWELL_MS (150)
+    assert affordable_attempt_timeout_ms(
+        60.0, 90_000, actions=[{"op": "scroll"}],
+    ) == 60_000 - 450
+
+
+def test_a_scroll_to_an_element_is_charged_its_deadline():
+    """scroll_into_view waits on the element like any selector op, so it
+    costs its timeout, not count x dwell."""
+    assert affordable_attempt_timeout_ms(
+        60.0, 90_000, actions=[{"op": "scroll", "selector": "#list"}],
+    ) == 60_000 - 5_000
+
+
+def test_actions_stack_with_the_other_phases():
+    assert affordable_attempt_timeout_ms(
+        60.0, 90_000,
+        wait_for_selector="li.x",
+        actions=[{"op": "click", "selector": "#a"}],
+    ) == (60_000 - 5_000) // 2
+
+
+def test_actions_alone_can_starve_the_attempt():
+    """Fifteen default-timeout actions cannot fit a 6s ceiling; the loop must
+    decline to start rather than cancel mid-flight."""
+    assert affordable_attempt_timeout_ms(
+        6.0, 45_000, actions=[{"op": "click", "selector": "#a"}] * 15,
+    ) is None
+
+
 def test_the_configured_timeout_is_a_ceiling_not_a_target():
     """Budget to spare must not lengthen an attempt past what was asked for."""
     assert affordable_attempt_timeout_ms(600.0, 30_000) == 30_000

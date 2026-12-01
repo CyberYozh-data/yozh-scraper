@@ -15,7 +15,7 @@ import logging
 
 import pytest
 
-from src.observability.log_format import JsonFormatter, TextFormatter
+from src.observability.log_format import JsonFormatter, TextFormatter, url_host
 
 
 def _record(msg="hello %s", args=("world",), **attrs) -> logging.LogRecord:
@@ -187,3 +187,11 @@ class TestTheHostFieldExists:
 
     def test_it_is_absent_when_not_set(self):
         assert "url_host" not in json.loads(JsonFormatter().format(_record()))
+
+    @pytest.mark.parametrize("url, host", [
+        ("https://example.com/a?token=secret", "example.com"),
+        ("not a url", "?"),
+        ("http://[::1/x", "?"),
+    ], ids=["host-only", "no-host", "unparseable"])
+    def test_its_value_is_the_host_alone_and_never_raises(self, url, host):
+        assert url_host(url) == host
